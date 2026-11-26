@@ -2,7 +2,7 @@ import json
 import socket
 import types
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch, MagicMock
 
 import news
@@ -113,9 +113,27 @@ class FreshnessTests(unittest.TestCase):
         self.assertEqual(result['article_count'], 1)
         self.assertIsNone(result['articles'][0]['rss_published_at_utc'])
 
-    def test_boundary_seven_days(self):
-        self.assertEqual(self.verify(page('2026-11-10T12:00:00Z'))['freshness_status'], 'VERIFIED_FRESH')
-        self.assertEqual(self.verify(page('2026-11-10T11:59:59Z'))['freshness_status'], 'STALE')
+    def test_boundary_two_days_accepted(self):
+        published = (NOW - timedelta(days=2)).isoformat()
+        result = self.verify(page(published))
+        self.assertEqual(result['freshness_status'], 'VERIFIED_FRESH')
+        self.assertTrue(freshness.is_current_article(result, NOW))
+        self.assertEqual(result['freshness_reason'],
+                         'Publisher original publication is within 2-day window')
+
+    def test_older_than_two_days_stale(self):
+        published = (NOW - timedelta(days=2, microseconds=1)).isoformat()
+        result = self.verify(page(published))
+        self.assertEqual(result['freshness_status'], 'STALE')
+        self.assertFalse(freshness.is_current_article(result, NOW))
+        self.assertEqual(result['freshness_reason'],
+                         'Original publication exceeds 2-day window')
+
+    def test_seven_days_old_stale(self):
+        published = (NOW - timedelta(days=7)).isoformat()
+        result = self.verify(page(published))
+        self.assertEqual(result['freshness_status'], 'STALE')
+        self.assertFalse(freshness.is_current_article(result, NOW))
 
     def test_grouping_excludes_unverified_and_legacy(self):
         for status in ('STALE', 'UNVERIFIED_DATE', None):

@@ -45,14 +45,14 @@ def fact_result():
 
 def base_analysis(upcoming):
     return {
-        "market_summary": "Controlled offline test",
+        "market_summary": "[INTERPRETATION]If domestic and global influences offset, Nifty could remain range-bound.[/INTERPRETATION]",
         "important_events": [],
         "next_day": {"outlook": "Mixed", "up_probability": 35,
                      "down_probability": 40, "sideways_probability": 25,
-                     "explanation": "Test baseline"},
+                     "explanation": "[INTERPRETATION]If domestic and global influences offset, Nifty could remain range-bound.[/INTERPRETATION]"},
         "next_2_6_weeks": {"outlook": "Mixed", "bullish_probability": 40,
                            "bearish_probability": 40, "sideways_probability": 20,
-                           "explanation": "Test baseline"},
+                           "explanation": "[INTERPRETATION]If domestic and global influences offset, Nifty could remain range-bound.[/INTERPRETATION]"},
         "key_risks": [],
         "missing_information": [],
         "upcoming_high_impact_events": upcoming,

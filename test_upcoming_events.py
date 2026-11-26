@@ -14,9 +14,9 @@ NEWS = {
     "events": [
         {
             "claims": [
-                {
-                    "sources": [SOURCE]
-                }
+                {"claim": f"Policy meeting is scheduled for 2026-11-{day}.",
+                 "sources": [SOURCE]}
+                for day in ("15", "16", "17")
             ]
         }
     ]
@@ -25,21 +25,21 @@ NEWS = {
 
 def base_analysis(events):
     return {
-        "market_summary": "Test",
+        "market_summary": "[INTERPRETATION]If domestic and global influences offset, Nifty could remain range-bound.[/INTERPRETATION]",
         "important_events": [],
         "next_day": {
             "outlook": "Mixed",
             "up_probability": 35,
             "down_probability": 40,
             "sideways_probability": 25,
-            "explanation": "Test"
+            "explanation": "[INTERPRETATION]If domestic and global influences offset, Nifty could remain range-bound.[/INTERPRETATION]"
         },
         "next_2_6_weeks": {
             "outlook": "Mixed",
             "bullish_probability": 35,
             "bearish_probability": 40,
             "sideways_probability": 25,
-            "explanation": "Test"
+            "explanation": "[INTERPRETATION]If domestic and global influences offset, Nifty could remain range-bound.[/INTERPRETATION]"
         },
         "key_risks": [],
         "missing_information": [],

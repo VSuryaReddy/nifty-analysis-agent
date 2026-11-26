@@ -50,6 +50,10 @@ class PipelineFailureTests(unittest.TestCase):
                 os.chdir(directory)
 
                 with (
+                    patch("main.collect_economic_calendars", return_value={
+                        "records": (), "policies": {}, "evidence": [],
+                        "diagnostics": {"sources": {}, "coverage_status": "unavailable"},
+                    }),
                     patch(
                         "main.fetch_market_snapshot",
                         return_value=snapshot,

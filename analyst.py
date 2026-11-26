@@ -5,6 +5,8 @@ import math
 import os
 import re
 from datetime import datetime, timezone
+from hashlib import sha256
+from copy import deepcopy
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
@@ -148,6 +150,30 @@ selling, or driving market movements unless qualified
 evidence explicitly supports those claims.
 
 Banking-sector strength does not prove FII buying.
+
+For every unverified FII/FPI/DII flow assertion, explicitly name the reporting
+publisher from the eligible claim's sources and use "reported", "reports" or
+"according to" in the same sentence. Repeat attribution whenever the claim
+is reused; attribution elsewhere in the JSON does not qualify that sentence.
+Keep source-specific amounts, periods and net/gross definitions separate.
+These are UNVERIFIED reports, not independently confirmed inflows.
+
+For sell-off explanations, distinguish observed declines from reported causes.
+Only repeat a causal explanation explicitly present in an eligible claim,
+explicitly naming its reporting publisher and using "reported", "reports" or
+"according to" in the same sentence; never promote it to an established cause.
+Otherwise describe the declines alone and discuss possible effects conditionally.
+
+These rules apply to ALL directional narrative fields: market_summary,
+important_events[].event, important_events[].reason, next_day.explanation,
+next_2_6_weeks.explanation and key_risks[]. Do not present reported figures
+or explanations as independently verified facts, including when using them
+to justify an outlook. If attribution cannot be supplied, omit the assertion.
+
+USD/INR is quoted as INR per USD. A negative daily_change_pct means the
+quote fell: USD weakened against INR and INR strengthened against USD.
+A positive change means the reverse; zero means unchanged. Do not call the
+USD/INR quote stronger when it fell. Preserve genuinely consistent INR wording.
 
 US TREASURY YIELDS:
 
@@ -334,6 +360,41 @@ Source titles and URLs are citation metadata.
 Do not extract additional factual claims from their
 wording beyond the associated qualified claim.
 
+Each retained claim includes a factual_statement with its existing evidence
+identifier, reporting publishers and UNVERIFIED qualification. For reported
+market developments, reference only its evidence_id in factual components.
+Application code inserts the canonical statement, including attribution and
+qualifications, after validation. If the statement is null because publisher metadata is missing, omit the assertion.
+Keep individual factual statements separate; do not combine unrelated claims
+into a stronger factual or causal conclusion. Discuss interpretations and
+possible market implications separately and conditionally.
+
+market_data contains separate instrument-specific dated observations. Preserve
+their instrument identity, as_of date and values when citing them. A daily
+percentage change alone does not establish correction territory, year-to-date
+returns or other historical conditions. Do not attach a reported explanation
+to numerical observations as an independently established cause.
+
+MANDATORY NARRATIVE BOUNDARIES (within existing JSON string fields):
+Every market_summary, next_day.explanation, next_2_6_weeks.explanation,
+important_events[].event, important_events[].reason and key_risks[] string
+must contain one or more of the following components, separated ONLY by whitespace:
+[OBS:identifier][/OBS]
+[NEWS:evidence_id][/NEWS]
+[INTERPRETATION]exact permitted interpretation[/INTERPRETATION]
+Copy only observation identifiers from narrative_contract.observations and news
+evidence_id from qualified_news. Leave OBS and NEWS bodies completely empty;
+never reproduce, paraphrase or extend factual statements. Application code alone
+resolves these references and inserts canonical facts from the original evidence.
+Important-event sources must include a source attached to each referenced news claim.
+Choose interpretations verbatim from narrative_contract.interpretations.
+These are hypothetical future conditions, not observations or news assertions.
+Do not insert other prose, dates, amounts, conclusions or causal links between
+components. Independently supported components do not establish causation.
+The bounded conditional grammar takes precedence over examples of free prose
+elsewhere in these instructions. Do not change the JSON schema or probabilities.
+Keep missing_information and the scheduled-event watchlist in their existing formats.
+
 An article title may contain unsupported details.
 Those details must not enter the analysis independently.
 
@@ -393,9 +454,12 @@ Use exactly this structure:
 
   "missing_information": [
     "Important unavailable or unverified input"
-  ]
+  ],
+  "upcoming_high_impact_events": []
 }
 
+All seven top-level fields are mandatory. Include both outlook horizons.
+Use empty lists only when no evidence-supported entries qualify; never omit a field.
 The example percentages are placeholders.
 Also include upcoming_high_impact_events as specified in section 12.
 Derive your own scenario estimates from the supplied
@@ -885,7 +949,245 @@ def source_citation_aliases(source):
     return aliases
 
 
-def validate_analysis(analysis, qualified_news, market_data=None, report_date=None):
+def _diagnostic_identifier(value):
+    """Opaque, reproducible identifiers: never print arbitrary model/source text."""
+    return sha256(json.dumps(value, sort_keys=True, ensure_ascii=True).encode("utf-8")).hexdigest()[:20]
+
+
+def _diagnostic_claim_dates(text):
+    """Recognise explicit dates for diagnostics only; never change acceptance."""
+    if not isinstance(text, str):
+        return []
+    dates = set()
+    for candidate in re.findall(r"(?<![\d-])\d{4}-\d{2}-\d{2}(?![\d-])", text):
+        try:
+            day = datetime.strptime(candidate, "%Y-%m-%d").date()
+        except ValueError:
+            continue
+        if claim_explicitly_supports_date(text, day):
+            dates.add(day.isoformat())
+    months = "January|February|March|April|May|June|July|August|September|October|November|December"
+    candidates = re.findall(
+        rf"\b(?:\d{{1,2}}(?:st|nd|rd|th)?\s+(?:{months})\s*,?\s*\d{{4}}|"
+        rf"(?:{months})\s+\d{{1,2}}(?:st|nd|rd|th)?\s*,?\s*\d{{4}})\b", text, re.I)
+    for candidate in candidates:
+        cleaned = re.sub(r"(?<=\d)(?:st|nd|rd|th)\b", "", candidate, flags=re.I)
+        cleaned = " ".join(cleaned.replace(",", " ").split())
+        for pattern in ("%d %B %Y", "%B %d %Y"):
+            try:
+                day = datetime.strptime(cleaned, pattern).date()
+            except ValueError:
+                continue
+            if claim_explicitly_supports_date(text, day):
+                dates.add(day.isoformat())
+    return sorted(dates)[:20]
+
+
+class UpcomingEventValidationError(ValueError):
+    """Safe structured failure context; still rejects the entire analysis."""
+    def __init__(self, message, diagnostic):
+        self.diagnostic = diagnostic
+        super().__init__(message + " | upcoming_event_diagnostic=" + json.dumps(diagnostic, ensure_ascii=True, sort_keys=True))
+
+
+def _upcoming_error(index, event, condition, evidence_state, claim_citations=(), event_date=None):
+    item = event if isinstance(event, dict) else {}
+    sources = item.get("sources")
+    pairs = [(source.get("title"), source.get("url")) for source in sources
+             if isinstance(source, dict) and isinstance(source.get("title"), str)
+             and isinstance(source.get("url"), str)] if isinstance(sources, list) else []
+    cited = set(pairs)
+    matches = []
+    for claim_index, (claim, aliases) in enumerate(claim_citations):
+        if aliases & cited:
+            matches.append({"qualified_claim_index": claim_index,
+                            "citation_identifiers": sorted(_diagnostic_identifier(pair) for pair in aliases & cited),
+                            "supports_claimed_date": bool(event_date and claim_explicitly_supports_date(claim.get("claim"), event_date)),
+                            "recognized_explicit_dates": _diagnostic_claim_dates(claim.get("claim"))})
+    if event_date and evidence_state == "missing_date_support" and any(m["recognized_explicit_dates"] for m in matches):
+        evidence_state = "inconsistent_date_support"
+    diagnostic = {
+        "event_index": index,
+        "event_identifier": "title-sha256:" + _diagnostic_identifier(item.get("event")),
+        "claimed_date": item.get("date") if isinstance(item.get("date"), str)
+            and re.fullmatch(r"\d{4}-\d{2}-\d{2}", item["date"]) else None,
+        "failed_condition": condition, "evidence_state": evidence_state,
+        "evidence_scope": "qualified_news_only; official_calendars_are_validated_and_appended_separately",
+        "citation_identifiers": [_diagnostic_identifier(pair) for pair in pairs[:20]],
+        "citation_count": len(sources) if isinstance(sources, list) else 0,
+        "matching_qualified_claim_count": len(matches), "matching_qualified_claims": matches[:20],
+        "uncited_claim_supports_claimed_date": bool(event_date and any(
+            not (aliases & cited) and claim_explicitly_supports_date(claim.get("claim"), event_date)
+            for claim, aliases in claim_citations)),
+        "detail_limit": 20,
+    }
+    return UpcomingEventValidationError(f"Upcoming event {index}: {condition}", diagnostic)
+
+
+# A closed hypothetical grammar prevents factual premises hiding behind "could".
+_NARRATIVE_CONDITIONS = (
+    "buying strengthens", "selling strengthens", "risk appetite improves",
+    "risk appetite deteriorates", "oil prices rise", "oil prices fall",
+    "the rupee strengthens", "the rupee weakens", "volatility rises",
+    "volatility eases", "domestic and global influences offset",
+)
+_NARRATIVE_OUTCOMES = ("rise", "fall", "remain range-bound")
+
+
+def _narrative_evidence(qualified_news, market_data):
+    """Canonical input statements; never modify eligible claims or market values."""
+    observations = {}
+    for name, observation in (market_data or {}).get("markets", {}).items():
+        price, change = observation.get("close"), observation.get("daily_change_pct")
+        if (not observation.get("symbol") or not observation.get("as_of")
+                or any(isinstance(v, bool) or not isinstance(v, (int, float))
+                       or not math.isfinite(v) for v in (price, change))):
+            continue
+        direction = "increased" if change > 0 else "decreased" if change < 0 else "unchanged"
+        statement = (f"{name} ({observation['symbol']}), as_of={observation['as_of']}: "
+                     f"reported daily-bar price={price}; daily_change_pct={change} ({direction}).")
+        if name == "usd_inr":
+            statement += (" INR per USD: USD weakened and INR strengthened." if change < 0 else
+                          " INR per USD: USD strengthened and INR weakened." if change > 0 else
+                          " INR per USD: USD and INR were unchanged against each other.")
+        # Preserve additional supplied indicators without deriving historical facts.
+        additional = {k: v for k, v in observation.items()
+                      if k not in ("symbol", "as_of", "close", "daily_change_pct")}
+        if additional:
+            statement += " Additional supplied observations: " + json.dumps(additional, sort_keys=True)
+        identifier = _diagnostic_identifier({"instrument": name, "observation": observation})
+        observations[identifier] = statement
+
+    news = deepcopy(qualified_news)
+    for event in news["events"]:
+        for claim in event["claims"]:
+            identifier = _diagnostic_identifier(claim)
+            publishers = list(dict.fromkeys(source["publisher"] for source in claim["sources"]
+                                           if source.get("publisher")))
+            qualification = {
+                "forecast": "a forecast, not a realized outcome",
+                "opinion": "an opinion, not an established fact",
+                "mixed": "mixed reporting and interpretation, not an established fact",
+            }.get(claim.get("claim_type"), "an unverified report")
+            claim["evidence_id"] = identifier
+            claim["factual_statement"] = (
+                f"[evidence_id={identifier}; {claim.get('evidence_status', 'UNVERIFIED')}; UNVERIFIED; {qualification}] "
+                f"According to {', '.join(publishers)}, it is reported that {claim['claim']}"
+                if publishers else None)
+    interpretations = [f"If {condition}, Nifty could {outcome}."
+                       for condition in _NARRATIVE_CONDITIONS for outcome in _NARRATIVE_OUTCOMES]
+    return observations, news, interpretations
+
+
+def _narrative_rejection(field, wording, reason, identifier, available):
+    """Bounded, credential-redacted diagnostics; never dump the model response."""
+    excerpt = wording
+    for name, value in os.environ.items():
+        if value and len(value) >= 6 and re.search(r"KEY|TOKEN|SECRET|PASSWORD", name, re.I):
+            excerpt = excerpt.replace(value, "[redacted]")
+    excerpt = re.sub(r"https?://\S+|\bsk-[\w-]+|\bBearer\s+\S+", "[redacted]", excerpt, flags=re.I)
+    excerpt = re.sub(r"[\x00-\x1f\x7f]", " ", excerpt)[:400]
+    diagnostic = {"field": field, "rejected_wording": excerpt,
+                  "wording_id": _diagnostic_identifier(wording), "reasons": [reason],
+                  "evidence_id": identifier if re.fullmatch(r"[0-9a-f]{20}", identifier or "") else None,
+                  "eligible_evidence_ids": list(available)[:20],
+                  "matching_evidence_ids": [identifier] if identifier in available else [],
+                  "evidence_ids_truncated": len(available) > 20}
+    raise ValueError("Evidence-bound narrative validation failed | wording_diagnostic="
+                     + json.dumps(diagnostic, ensure_ascii=True))
+
+
+def _validate_directional_wording(analysis, qualified_news, market_data, *, render=False, exclude=False):
+    """Validate ID-only facts; optionally render from original application evidence."""
+    observations, news, interpretations = _narrative_evidence(qualified_news, market_data)
+    reported = {claim["evidence_id"]: claim for event in news["events"]
+                for claim in event["claims"] if claim["factual_statement"] is not None}
+    available = {**observations, **reported}
+    texts = [("market_summary", analysis["market_summary"], None),
+             ("next_day.explanation", analysis["next_day"]["explanation"], None),
+             ("next_2_6_weeks.explanation", analysis["next_2_6_weeks"]["explanation"], None)]
+    texts += [(f"key_risks[{i}]", text, None) for i, text in enumerate(analysis["key_risks"])]
+    texts += [(f"important_events[{i}].{key}", event[key], event["sources"])
+              for i, event in enumerate(analysis["important_events"]) for key in ("event", "reason")]
+    boundary = re.compile(r"\[(OBS|NEWS|INTERPRETATION)(?::([0-9a-f]{20}))?\](.*?)\[/\1\]", re.S)
+    rendered_fields = []
+    dropped_events = set()
+    omissions = []
+    for field, text, citations in texts:
+        if not text and any(f"narrative in {field}." in note for note in analysis["missing_information"]):
+            continue
+        retained = []
+        position = 0
+        defective = False
+        ambiguous = False
+        for component in boundary.finditer(text):
+            gap = text[position:component.start()]
+            kind, identifier, content = component.groups()
+            reason = None
+            if gap.strip():
+                if not exclude:
+                    _narrative_rejection(field, gap, "unbounded_text_or_connection", None, available)
+                defective = True
+                ambiguous |= "[" in gap or "]" in gap
+            if kind == "OBS":
+                if identifier not in observations or content != "":
+                    reason = "observation_mismatch"
+            elif kind == "NEWS":
+                if identifier not in reported or content != "":
+                    reason = "news_statement_mismatch"
+                elif citations is not None:
+                    supported = set().union(*(source_citation_aliases(s) for s in reported[identifier]["sources"]))
+                    if not supported.intersection((s.get("title"), s.get("url")) for s in citations):
+                        reason = "news_citation_mismatch"
+            elif identifier is not None or content not in interpretations:
+                reason = "unsupported_conditional_interpretation"
+            if reason:
+                if not exclude:
+                    _narrative_rejection(field, component.group(), reason, identifier, available)
+                defective = True
+                ambiguous |= "[" in content or "]" in content
+            else:
+                canonical = observations[identifier] if kind == "OBS" else (
+                    reported[identifier]["factual_statement"] if kind == "NEWS" else content)
+                retained.append(component.group() if not render else (
+                    f"[{kind}:{identifier}]{canonical}[/{kind}]" if identifier is not None
+                    else f"[{kind}]{canonical}[/{kind}]"))
+            position = component.end()
+        tail = text[position:]
+        if tail.strip() or not retained:
+            if not exclude:
+                _narrative_rejection(field, tail, "unbounded_text_or_connection", None, available)
+            defective = True
+            ambiguous |= "[" in tail or "]" in tail
+        if defective:
+            omissions.append(f"Partial report: omitted unsupported or ambiguous narrative in {field}.")
+            if field.startswith("important_events["):
+                dropped_events.add(int(re.search(r"\[(\d+)\]", field)[1]))
+        # Broken/nested markup cannot establish independent component boundaries.
+        value = "" if ambiguous else " ".join(retained)
+        rendered_fields.append((field, value))
+    if render or exclude:
+        for field, text in rendered_fields:
+            path = re.findall(r"[a-z_][a-z0-9_]*|[0-9]+", field)
+            parent = analysis
+            for key in path[:-1]:
+                parent = parent[int(key) if key.isdigit() else key]
+            key = path[-1]
+            parent[int(key) if key.isdigit() else key] = text
+        if exclude:
+            analysis["important_events"] = [event for i, event in enumerate(analysis["important_events"])
+                                             if i not in dropped_events]
+            analysis["key_risks"] = [text for text in analysis["key_risks"] if text]
+            for horizon in ("next_day", "next_2_6_weeks"):
+                if omissions:
+                    omissions.append(f"{horizon}: probabilities retained unchanged as subjective model estimates; "
+                                     "their supporting grounding has not been established after narrative exclusions. "
+                                     "They are not empirically validated forecasts.")
+            analysis["missing_information"].extend(note for note in omissions
+                                                    if note not in analysis["missing_information"])
+
+
+def validate_analysis(analysis, qualified_news, market_data=None, report_date=None, *, exclude_narrative=False):
     """
     Validate JSON structure, probabilities and citations.
 
@@ -1064,24 +1366,25 @@ def validate_analysis(analysis, qualified_news, market_data=None, report_date=No
     retained_upcoming = []
     for index, event in enumerate(analysis["upcoming_high_impact_events"]):
         if not isinstance(event, dict):
-            raise ValueError(f"Upcoming event {index} must be an object")
+            raise _upcoming_error(index, event, "must be an object", "malformed_event")
         for field in ("event", "date", "why_watch"):
             if not isinstance(event.get(field), str) or not event[field].strip():
-                raise ValueError(f"Upcoming event {index}: invalid {field}")
+                raise _upcoming_error(index, event, f"invalid {field}", "missing_or_malformed_field", claim_citations)
         try:
             event_date = datetime.strptime(event["date"], "%Y-%m-%d").date()
         except ValueError as exc:
-            raise ValueError(f"Upcoming event {index}: invalid date") from exc
+            raise _upcoming_error(index, event, "invalid date", "invalid_date", claim_citations) from None
         if event_date.isoformat() != event["date"]:
-            raise ValueError(f"Upcoming event {index}: date must be YYYY-MM-DD")
+            raise _upcoming_error(index, event, "date must be YYYY-MM-DD", "invalid_date", claim_citations)
         sources = event.get("sources")
         if not isinstance(sources, list) or not sources:
-            raise ValueError(f"Upcoming event {index} requires sources")
+            raise _upcoming_error(index, event, "requires sources", "missing_citation", claim_citations, event_date)
         for source in sources:
-            if not isinstance(source, dict) or (
+            if (not isinstance(source, dict) or not isinstance(source.get("title"), str)
+                    or not isinstance(source.get("url"), str) or (
                 source.get("title"), source.get("url")
-            ) not in allowed_sources:
-                raise ValueError(f"Upcoming event {index}: unqualified source")
+            ) not in allowed_sources):
+                raise _upcoming_error(index, event, "unqualified source", "ineligible_citation", claim_citations, event_date)
         # The SAME retained claim must contain the date and cite one
         # of this event's sources. Source membership alone is insufficient.
         cited_pairs = {(source["title"], source["url"]) for source in sources}
@@ -1091,39 +1394,121 @@ def validate_analysis(analysis, qualified_news, market_data=None, report_date=No
             for claim, aliases in claim_citations
         )
         if not date_supported:
-            raise ValueError(
-                f"Upcoming event {index}: scheduled date not supported "
-                "by a cited qualified claim"
-            )
+            raise _upcoming_error(index, event, "scheduled date not supported by a cited qualified claim",
+                                  "missing_date_support", claim_citations, event_date)
         if event_date >= report_date:
             retained_upcoming.append(event)
     analysis["upcoming_high_impact_events"] = retained_upcoming
 
-    if market_data is not None:
-        missing_markets = set(
-            market_data.get("errors", {})
-        )
+    if exclude_narrative:
+        # Model notes are free prose, not qualified evidence or trusted diagnostics.
+        if analysis["missing_information"]:
+            analysis["missing_information"] = [
+                "Partial report: model-written missing-information prose omitted; limitations below are application-generated."]
+        for market_name in sorted((market_data or {}).get("errors", {})):
+            analysis["missing_information"].append(f"Missing market input: {market_name}.")
+        if not qualified_news["events"]:
+            analysis["missing_information"].append("No eligible qualified news available; news coverage is incomplete.")
+        analysis["missing_information"].append(
+            "Probabilities are unchanged subjective model estimates. Their factual grounding is not independently "
+            "established; they are not empirically validated forecasts.")
+        _validate_directional_wording(analysis, qualified_news, market_data, exclude=True)
+    elif market_data is not None:
+        reported_missing = " ".join(analysis["missing_information"]).lower()
+        for market_name in market_data.get("errors", {}):
+            if market_name.lower() not in reported_missing and market_name.replace("_", " ").lower() not in reported_missing:
+                raise ValueError(f"AI did not acknowledge missing market input: {market_name}")
 
-        reported_missing = " ".join(
-            analysis["missing_information"]
-        ).lower()
-
-        for market_name in missing_markets:
-            readable_name = market_name.replace("_", " ")
-
-            if (
-                market_name.lower() not in reported_missing
-                and readable_name.lower() not in reported_missing
-            ):
-                raise ValueError(
-                    f"AI did not acknowledge missing "
-                    f"market input: {market_name}"
-                )    
-    
+    _validate_directional_wording(analysis, qualified_news, market_data)
     return analysis
 
 
-def analyze_market(market_data, fact_result):
+def _validate_optional_watchlist(analysis, qualified_news, market_data, report_date):
+    """Drop only isolated optional evidence failures; all strict checks still run."""
+    candidate = deepcopy(analysis)
+    diagnostics = []
+    while True:
+        try:
+            validated = validate_analysis(candidate, qualified_news, market_data, report_date, exclude_narrative=True)
+            break
+        except UpcomingEventValidationError as error:
+            info = error.diagnostic
+            if info["evidence_state"] not in (
+                    "missing_citation", "ineligible_citation", "missing_date_support", "inconsistent_date_support"):
+                raise
+            event = candidate["upcoming_high_impact_events"][info["event_index"]]
+            # Fail closed if deletion could leave an unsupported schedule or a
+            # conclusion relying on the same evidence. Do not rewrite prose or
+            # probabilities, infer a replacement date, or use calendar evidence.
+            remainder = {key: value for key, value in candidate.items()
+                         if key != "upcoming_high_impact_events"}
+            text = json.dumps(remainder, ensure_ascii=True).casefold()
+            tokens = set(re.findall(r"[a-z][a-z0-9]{2,}", event["event"].casefold())) - {
+                "the", "and", "for", "scheduled", "upcoming", "event", "meeting", "release", "decision"}
+            sources = event.get("sources")
+            citation_tokens = [value.casefold() for source in (sources if isinstance(sources, list) else [])
+                               if isinstance(source, dict) for key in ("title", "url")
+                               if isinstance((value := source.get(key)), str) and value]
+            if (not tokens or any(re.search(r"\b" + re.escape(token) + r"\b", text) for token in tokens)
+                    or event["date"] in _diagnostic_claim_dates(text)
+                    or any(json.dumps(value, ensure_ascii=True)[1:-1] in text for value in citation_tokens)
+                    or re.search(r"\b(?:scheduled|upcoming|tomorrow|next week)\b", text)):
+                raise
+            candidate["upcoming_high_impact_events"].pop(info["event_index"])
+            diagnostics.append(
+                f"Excluded optional upcoming event {info['event_identifier']} ({info['claimed_date']}): "
+                f"{info['failed_condition']} [{info['evidence_state']}].")
+    validated["missing_information"].extend(diagnostics)
+    return validate_analysis(validated, qualified_news, market_data, report_date)
+
+
+def _directional_response_schema():
+    """Constrain response shape; the strict evidence validator remains authoritative."""
+    def obj(properties):
+        return {"type": "object", "properties": properties,
+                "required": list(properties), "additionalProperties": False}
+
+    string = {"type": "string"}
+    strings = {"type": "array", "items": string}
+    sources = {"type": "array", "items": obj({"title": string, "url": string})}
+
+    def outlook(fields):
+        return obj({"outlook": {"type": "string", "enum": sorted(ALLOWED_OUTLOOKS)},
+                    **{field: {"type": "number", "minimum": 0, "maximum": 100}
+                       for field in fields}, "explanation": string})
+
+    return obj({
+        "market_summary": string,
+        "important_events": {"type": "array", "items": obj({
+            "event": string, "impact": {"type": "string", "enum": sorted(ALLOWED_IMPACTS)},
+            "reason": string, "sources": sources})},
+        "next_day": outlook(("up_probability", "down_probability", "sideways_probability")),
+        "next_2_6_weeks": outlook(("bullish_probability", "bearish_probability", "sideways_probability")),
+        "key_risks": strings,
+        "missing_information": strings,
+        "upcoming_high_impact_events": {"type": "array", "items": obj({
+            "event": string, "date": string, "why_watch": string, "sources": sources})},
+    })
+
+
+def _parse_directional_response(response):
+    """Never interpret an incomplete response as a completed analysis."""
+    if response.status != "completed":
+        reason = getattr(response.incomplete_details, "reason", None)
+        raise ValueError(
+            f"Directional response not completed: status={response.status}, "
+            f"reason={reason}, response_id={response.id}"
+        )
+    try:
+        return json.loads(response.output_text)
+    except json.JSONDecodeError as error:
+        raise ValueError(
+            f"Directional response contains invalid JSON at character {error.pos}; "
+            f"response_id={response.id}"
+        ) from error
+
+
+def analyze_market(market_data, fact_result, event_records=(), calendar_policies=None):
     """
     Generate the Nifty analysis using market data
     and qualified news evidence.
@@ -1140,6 +1525,12 @@ def analyze_market(market_data, fact_result):
         ZoneInfo("Asia/Kolkata")
     )
 
+    # Materialize adapter iterators and fail closed before making an API call.
+    # Calendar records deliberately stay outside the directional model input.
+    from event_intelligence import prepare_event_watchlist, append_event_watchlist
+    event_records = tuple(event_records)
+    prepare_event_watchlist(event_records, now_ist, calendar_policies)
+
     market_session_note = (
         "Market-data values are daily-bar observations. "
         "Their as_of dates must be respected. "
@@ -1152,11 +1543,13 @@ def analyze_market(market_data, fact_result):
     market_data
     )
 
+    observations, narrative_news, interpretations = _narrative_evidence(qualified_news, market_data)
     evidence = {
         "analysis_time_ist": now_ist.isoformat(),
         "market_session_note": market_session_note,
         "market_data": market_data,
-        "qualified_news": qualified_news,
+        "qualified_news": narrative_news,
+        "narrative_contract": {"observations": observations, "interpretations": interpretations},
     }
 
     client = OpenAI(api_key=api_key)
@@ -1177,18 +1570,29 @@ def analyze_market(market_data, fact_result):
         ),
         text={
             "format": {
-                "type": "json_object"
+                "type": "json_schema",
+                "name": "nifty_directional_analysis",
+                "strict": True,
+                "schema": _directional_response_schema(),
             }
         },
     )
 
-    analysis = json.loads(
-        response.output_text
-    )
+    analysis = _parse_directional_response(response)
 
-    return validate_analysis(
+    validated = _validate_optional_watchlist(
         analysis,
         qualified_news,
         market_data,
         now_ist.date(),
+    )
+    _validate_directional_wording(validated, qualified_news, market_data, render=True)
+    append_event_watchlist(validated, event_records, now_ist, calendar_policies)
+    from market_impact import append_market_impact_assessments
+    append_market_impact_assessments(
+        validated, qualified_news, event_records, now_ist, calendar_policies, fact_result
+    )
+    from conditional_scenarios import append_conditional_scenarios
+    return append_conditional_scenarios(
+        validated, market_data, qualified_news, event_records, now_ist, calendar_policies, fact_result
     )

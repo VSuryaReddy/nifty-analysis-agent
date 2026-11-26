@@ -45,14 +45,14 @@ def fact_result():
 
 def base_analysis(upcoming):
     return {
-        "market_summary": "Controlled offline test",
+        "market_summary": "[INTERPRETATION]If domestic and global influences offset, Nifty could remain range-bound.[/INTERPRETATION]",
         "important_events": [],
         "next_day": {"outlook": "Mixed", "up_probability": 35,
                      "down_probability": 40, "sideways_probability": 25,
-                     "explanation": "Test baseline"},
+                     "explanation": "[INTERPRETATION]If domestic and global influences offset, Nifty could remain range-bound.[/INTERPRETATION]"},
         "next_2_6_weeks": {"outlook": "Mixed", "bullish_probability": 40,
                            "bearish_probability": 40, "sideways_probability": 20,
-                           "explanation": "Test baseline"},
+                           "explanation": "[INTERPRETATION]If domestic and global influences offset, Nifty could remain range-bound.[/INTERPRETATION]"},
         "key_risks": [],
         "missing_information": [],
         "upcoming_high_impact_events": upcoming,
@@ -87,6 +87,11 @@ class UpcomingEventsIntegrationTests(unittest.TestCase):
         self.assertEqual(events[0]["claims"][0]["sources"][0]["url"], SOURCE["url"])
 
     def test_today_and_future_retained_yesterday_removed(self):
+        # Each occurrence needs its own explicitly dated qualified claim.
+        for day in ("16", "17"):
+            claim = copy.deepcopy(self.qualified_news["events"][0]["claims"][0])
+            claim["claim"] = f"A policy decision is scheduled for {day} November 2026."
+            self.qualified_news["events"][0]["claims"].append(claim)
         result = self.validate([
             upcoming_event("2026-11-16"),
             upcoming_event("2026-11-17"),

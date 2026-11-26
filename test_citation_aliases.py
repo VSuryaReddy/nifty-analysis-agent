@@ -2,7 +2,7 @@ import copy
 import unittest
 from datetime import date
 
-from analyst import prepare_qualified_news, validate_analysis
+from analyst import prepare_qualified_news, validate_analysis, _narrative_evidence
 from test_upcoming_events_validated import base_analysis, fact_result
 
 
@@ -27,9 +27,11 @@ class CitationAliasTests(unittest.TestCase):
         citation = {'title': self.title if title is None else title, 'url': url}
         result = base_analysis([])
         if kind == 'important':
+            _, rendered, interpretations = _narrative_evidence(self.qualified_news(), None)
+            claim = rendered['events'][0]['claims'][0]
             result['important_events'] = [{
-                'event': 'Policy decision', 'impact': 'Mixed',
-                'reason': 'Qualified claim', 'sources': [citation],
+                'event': f"[NEWS:{claim['evidence_id']}][/NEWS]", 'impact': 'Mixed',
+                'reason': f'[INTERPRETATION]{interpretations[0]}[/INTERPRETATION]', 'sources': [citation],
             }]
         else:
             result['upcoming_high_impact_events'] = [{
