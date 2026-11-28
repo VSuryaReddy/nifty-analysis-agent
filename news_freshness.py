@@ -80,7 +80,8 @@ def interrupt_socket(sock):
     sock.close()
 
 
-def fetch_public_page(url, deadline, *, body=None):
+def fetch_public_page(url, deadline, *, body=None, allowed_hosts=None,
+                      return_bytes=False, max_bytes=MAX_PAGE_BYTES):
     """Validate every hop and pin the connection to a checked public IP."""
     for _ in range(5):
         parts = urlsplit(url)
@@ -88,6 +89,10 @@ def fetch_public_page(url, deadline, *, body=None):
                 or parts.username or parts.password
                 or parts.port not in (None, 80, 443)):
             raise ValueError('Unsafe publisher URL')
+        if allowed_hosts is not None and (
+            parts.scheme != 'https' or parts.hostname not in allowed_hosts
+        ):
+            raise ValueError('Unapproved official calendar destination')
         port = parts.port or (443 if parts.scheme == 'https' else 80)
         addresses = resolve_public_addresses(parts.hostname, port, deadline)
         remaining = deadline - time.monotonic()
@@ -136,14 +141,15 @@ def fetch_public_page(url, deadline, *, body=None):
                 if remaining <= 0:
                     raise TimeoutError('Publication verification deadline exceeded')
                 sock.settimeout(remaining)
-                chunk = response.read1(min(65536, MAX_PAGE_BYTES + 1 - size))
+                chunk = response.read1(min(65536, max_bytes + 1 - size))
                 if not chunk:
                     break
                 chunks.append(chunk)
                 size += len(chunk)
-                if size > MAX_PAGE_BYTES:
+                if size > max_bytes:
                     raise ValueError('Publisher page exceeds size limit')
-            return url, b''.join(chunks).decode('utf-8', errors='replace')
+            content = b''.join(chunks)
+            return url, content if return_bytes else content.decode('utf-8', errors='replace')
         finally:
             if watchdog is not None:
                 watchdog.cancel()
@@ -338,9 +344,9 @@ def verify_original_publication(url, reference_time):
             result['freshness_reason'] = 'Original publication date is in the future'
             result['publication_verification_failed'] = True
         elif age > timedelta(days=MAX_AGE_DAYS):
-            result.update(freshness_status='STALE', freshness_reason='Original publication exceeds seven-day window')
+            result.update(freshness_status='STALE', freshness_reason=f'Original publication exceeds {MAX_AGE_DAYS}-day window')
         else:
-            result.update(freshness_status='VERIFIED_FRESH', freshness_reason='Publisher original publication is within seven-day window')
+            result.update(freshness_status='VERIFIED_FRESH', freshness_reason=f'Publisher original publication is within {MAX_AGE_DAYS}-day window')
     except (OSError, ValueError, TypeError, http.client.HTTPException, RecursionError) as exc:
         result['freshness_reason'] = str(exc)
         result['publication_verification_failed'] = True

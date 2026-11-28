@@ -1,2 +1,3 @@
 feedparser
 pytest
+pypdf>=6,<7
