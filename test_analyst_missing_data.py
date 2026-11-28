@@ -532,11 +532,85 @@ class AnalystMissingDataTests(unittest.TestCase):
         self.assertIn("Missing market input: india_vix.", result["missing_information"])
         self.assertTrue(any("No eligible qualified news" in note for note in result["missing_information"]))
 
-    def test_structural_probability_and_citation_errors_remain_fatal(self):
+    def test_invalid_event_citations_degrade_without_changing_supported_inputs(self):
+        from analyst import _validate_optional_watchlist
+        from datetime import date
+        market, news, obs, report, interpretation = self.narrative_inputs()
+        source = news["events"][0]["claims"][0]["sources"][0]
+        valid = {"title": source["title"], "url": source["url"]}
+        invalid = {"title": "Invented", "url": "https://unqualified.example"}
+        for citations in ([invalid], [valid, invalid]):
+            with self.subTest(citations=citations):
+                value = copy.deepcopy(self.analysis)
+                independent = {"event": report, "reason": interpretation,
+                               "impact": "Mixed", "sources": [valid]}
+                value["important_events"] = [
+                    {"event": "EXCLUDED_EVENT", "reason": "DEPENDENT_CONCLUSION",
+                     "impact": "Positive", "sources": citations}, independent,
+                    {"event": report, "reason": "Depends on EXCLUDED_EVENT",
+                     "impact": "Negative", "sources": [valid]}]
+                value["market_summary"] = obs
+                value["next_day"]["explanation"] = obs + " Depends on EXCLUDED_EVENT"
+                value["next_2_6_weeks"]["explanation"] = report
+                value["key_risks"] = ["Depends on EXCLUDED_EVENT", obs]
+                before = copy.deepcopy((value, market, news))
+                result = _validate_optional_watchlist(value, news, market, date(2026, 11, 17))
+                self.assertEqual(result["important_events"], [independent])
+                self.assertEqual(result["market_summary"], obs)
+                self.assertEqual(result["next_day"]["explanation"], "")
+                self.assertEqual(result["next_2_6_weeks"]["explanation"], report)
+                self.assertEqual(result["key_risks"], [obs])
+                self.assertNotIn("EXCLUDED_EVENT", json.dumps(result))
+                self.assertNotIn("DEPENDENT_CONCLUSION", json.dumps(result))
+                notes = " ".join(result["missing_information"])
+                self.assertIn("excluded important_events[0] in full", notes)
+                self.assertIn("ineligible citation", notes)
+                self.assertIn("independence from excluded evidence", notes)
+                for horizon in ("next_day", "next_2_6_weeks"):
+                    for key in value[horizon]:
+                        if key != "explanation":
+                            self.assertEqual(result[horizon][key], value[horizon][key])
+                self.assertEqual((value, market, news), before)
+                self.assertEqual(validate_analysis(copy.deepcopy(result), news, market), result)
+                broken = copy.deepcopy(result)
+                broken["important_events"][0]["sources"].append(invalid)
+                with self.assertRaisesRegex(ValueError, "qualified news evidence"):
+                    validate_analysis(broken, news, market)
+
+    def test_citation_exclusion_continues_supported_downstream_assessments(self):
+        from test_market_impact import facts
+        market, news, obs, report, interpretation = self.narrative_inputs()
+        value = copy.deepcopy(self.analysis)
+        value["important_events"] = [{"event": report, "reason": interpretation, "impact": "Positive",
+            "sources": [{"title": "Invented", "url": "https://unqualified.example"}]}]
+        data = facts("Markets declined, driven by AI selling")
+        baseline = self.call_response(json.dumps(self.analysis), market=market, facts=data)
+        result = self.call_response(json.dumps(value), market=market, facts=data)
+        self.assertEqual(result["important_events"], [])
+        self.assertEqual(result["market_impact_assessments"], baseline["market_impact_assessments"])
+        self.assertEqual(result["conditional_scenarios"], baseline["conditional_scenarios"])
+
+    def test_citation_exclusion_omits_uncertain_watchlist_but_checks_its_structure(self):
+        from analyst import _validate_optional_watchlist, prepare_qualified_news
+        from test_upcoming_events_validated import fact_result, base_analysis, upcoming_event
+        from datetime import date
+        market = {"markets": {}, "collected_at_utc": "2026-11-17T12:00:00+00:00"}
+        news = prepare_qualified_news(fact_result(), market)
+        value = base_analysis([upcoming_event("2026-11-18")])
+        value["important_events"] = [{"event": "Excluded", "reason": "Unsupported", "impact": "Mixed",
+            "sources": [{"title": "Invented", "url": "https://unqualified.example"}]}]
+        result = _validate_optional_watchlist(value, news, market, date(2026, 11, 17))
+        self.assertEqual(result["upcoming_high_impact_events"], [])
+        self.assertTrue(any("omitted model watchlist" in note for note in result["missing_information"]))
+        value["upcoming_high_impact_events"][0]["date"] = "invalid"
+        with self.assertRaises(ValueError):
+            _validate_optional_watchlist(value, news, market, date(2026, 11, 17))
+
+    def test_structural_probability_and_source_shape_errors_remain_fatal(self):
         from test_market_impact import facts
         inputs = self.narrative_inputs()
         value = copy.deepcopy(self.analysis)
-        for defect in ("probability", "structure", "citation"):
+        for defect in ("probability", "structure", "citation", "citation_fields"):
             broken = copy.deepcopy(value)
             broken["market_summary"] = "Unsupported prose should not hide a fatal error"
             if defect == "probability":
@@ -545,7 +619,7 @@ class AnalystMissingDataTests(unittest.TestCase):
                 broken["key_risks"] = "wrong type"
             else:
                 broken["important_events"] = [{"event": inputs[3], "reason": inputs[4], "impact": "Mixed",
-                    "sources": [{"title": "Invented", "url": "https://unqualified.example"}]}]
+                    "sources": [{} if defect == "citation_fields" else "malformed citation"]}]
             with self.subTest(defect=defect), self.assertRaises(ValueError):
                 self.call_response(json.dumps(broken), market=inputs[0], facts=facts("Markets declined, driven by AI selling"))
 

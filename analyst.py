@@ -1304,6 +1304,8 @@ def validate_analysis(analysis, qualified_news, market_data=None, report_date=No
             allowed_sources.update(aliases)
             claim_citations.append((claim, aliases))
 
+    rejected_events = set()
+    citation_omissions = []
     for index, event in enumerate(
         analysis["important_events"]
     ):
@@ -1342,7 +1344,8 @@ def validate_analysis(analysis, qualified_news, market_data=None, report_date=No
             )
 
         for source in sources:
-            if not isinstance(source, dict):
+            if (not isinstance(source, dict) or not isinstance(source.get("title"), str)
+                    or not isinstance(source.get("url"), str)):
                 raise ValueError(
                     f"Invalid source object in event {index}"
                 )
@@ -1353,11 +1356,32 @@ def validate_analysis(analysis, qualified_news, market_data=None, report_date=No
             )
 
             if source_pair not in allowed_sources:
+                if exclude_narrative:
+                    rejected_events.add(index)
+                    continue
                 raise ValueError(
                     "AI used a source that is not present "
                     "in the qualified news evidence: "
                     f"{source_pair}"
                 )
+    if rejected_events:
+        analysis["important_events"] = [event for index, event in enumerate(analysis["important_events"])
+                                        if index not in rejected_events]
+        # Cross-field prose has no dependency graph. Retain only standalone
+        # canonical fact references; omit whole fields containing interpretations
+        # or free prose rather than assume independence from the removed events.
+        fact_only = re.compile(r"(?:\s*\[(OBS|NEWS):[0-9a-f]{20}\]\[/\1\]\s*)+")
+        fields = [(analysis, "market_summary", "market_summary")]
+        fields += [(analysis[horizon], "explanation", horizon + ".explanation")
+                   for horizon in ("next_day", "next_2_6_weeks")]
+        fields += [(analysis["key_risks"], index, f"key_risks[{index}]")
+                   for index in range(len(analysis["key_risks"]))]
+        for parent, key, field in fields:
+            if not fact_only.fullmatch(parent[key]):
+                parent[key] = ""
+                citation_omissions.append(
+                    f"Partial report: omitted uncertain dependent narrative in {field}.")
+        analysis["key_risks"] = [text for text in analysis["key_risks"] if text]
     # Date-based watchlist filtering, independent of the model's
     # interpretation of whether today's event has finished.
     report_date = (
@@ -1399,6 +1423,12 @@ def validate_analysis(analysis, qualified_news, market_data=None, report_date=No
         if event_date >= report_date:
             retained_upcoming.append(event)
     analysis["upcoming_high_impact_events"] = retained_upcoming
+    if rejected_events and retained_upcoming:
+        # Dates/citations were checked above, but free-text watchlist reasons
+        # cannot establish independence from an excluded directional event.
+        analysis["upcoming_high_impact_events"] = []
+        citation_omissions.append(
+            "Partial report: omitted model watchlist narrative because independence from excluded events is uncertain.")
 
     if exclude_narrative:
         # Model notes are free prose, not qualified evidence or trusted diagnostics.
@@ -1412,7 +1442,15 @@ def validate_analysis(analysis, qualified_news, market_data=None, report_date=No
         analysis["missing_information"].append(
             "Probabilities are unchanged subjective model estimates. Their factual grounding is not independently "
             "established; they are not empirically validated forecasts.")
+        analysis["missing_information"].extend(citation_omissions)
         _validate_directional_wording(analysis, qualified_news, market_data, exclude=True)
+        if rejected_events:
+            analysis["missing_information"].extend(
+                f"Partial report: excluded important_events[{index}] in full because of an ineligible citation."
+                for index in sorted(rejected_events))
+            analysis["missing_information"].append(
+                "Valid probability groups are unchanged; their independence from excluded evidence and "
+                "their evidential grounding cannot be established.")
     elif market_data is not None:
         reported_missing = " ".join(analysis["missing_information"]).lower()
         for market_name in market_data.get("errors", {}):
@@ -1429,7 +1467,7 @@ def _validate_optional_watchlist(analysis, qualified_news, market_data, report_d
     diagnostics = []
     while True:
         try:
-            validated = validate_analysis(candidate, qualified_news, market_data, report_date, exclude_narrative=True)
+            validated = validate_analysis(deepcopy(candidate), qualified_news, market_data, report_date, exclude_narrative=True)
             break
         except UpcomingEventValidationError as error:
             info = error.diagnostic
