@@ -1304,7 +1304,7 @@ def validate_analysis(analysis, qualified_news, market_data=None, report_date=No
             allowed_sources.update(aliases)
             claim_citations.append((claim, aliases))
 
-    rejected_events = set()
+    rejected_events = {}
     citation_omissions = []
     for index, event in enumerate(
         analysis["important_events"]
@@ -1339,6 +1339,9 @@ def validate_analysis(analysis, qualified_news, market_data=None, report_date=No
             )
 
         if not sources:
+            if exclude_narrative:
+                rejected_events[index] = "no supporting sources"
+                continue
             raise ValueError(
                 f"Event {index} has no supporting sources"
             )
@@ -1357,7 +1360,7 @@ def validate_analysis(analysis, qualified_news, market_data=None, report_date=No
 
             if source_pair not in allowed_sources:
                 if exclude_narrative:
-                    rejected_events.add(index)
+                    rejected_events[index] = "an ineligible citation"
                     continue
                 raise ValueError(
                     "AI used a source that is not present "
@@ -1446,7 +1449,7 @@ def validate_analysis(analysis, qualified_news, market_data=None, report_date=No
         _validate_directional_wording(analysis, qualified_news, market_data, exclude=True)
         if rejected_events:
             analysis["missing_information"].extend(
-                f"Partial report: excluded important_events[{index}] in full because of an ineligible citation."
+                f"Partial report: excluded important_events[{index}] in full because of {rejected_events[index]}."
                 for index in sorted(rejected_events))
             analysis["missing_information"].append(
                 "Valid probability groups are unchanged; their independence from excluded evidence and "

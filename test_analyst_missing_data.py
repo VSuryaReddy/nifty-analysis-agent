@@ -539,7 +539,7 @@ class AnalystMissingDataTests(unittest.TestCase):
         source = news["events"][0]["claims"][0]["sources"][0]
         valid = {"title": source["title"], "url": source["url"]}
         invalid = {"title": "Invented", "url": "https://unqualified.example"}
-        for citations in ([invalid], [valid, invalid]):
+        for citations in ([], [invalid], [valid, invalid]):
             with self.subTest(citations=citations):
                 value = copy.deepcopy(self.analysis)
                 independent = {"event": report, "reason": interpretation,
@@ -564,7 +564,7 @@ class AnalystMissingDataTests(unittest.TestCase):
                 self.assertNotIn("DEPENDENT_CONCLUSION", json.dumps(result))
                 notes = " ".join(result["missing_information"])
                 self.assertIn("excluded important_events[0] in full", notes)
-                self.assertIn("ineligible citation", notes)
+                self.assertIn("ineligible citation" if citations else "no supporting sources", notes)
                 self.assertIn("independence from excluded evidence", notes)
                 for horizon in ("next_day", "next_2_6_weeks"):
                     for key in value[horizon]:
@@ -576,19 +576,25 @@ class AnalystMissingDataTests(unittest.TestCase):
                 broken["important_events"][0]["sources"].append(invalid)
                 with self.assertRaisesRegex(ValueError, "qualified news evidence"):
                     validate_analysis(broken, news, market)
+                broken = copy.deepcopy(result)
+                broken["important_events"][0]["sources"] = []
+                with self.assertRaisesRegex(ValueError, "has no supporting sources"):
+                    validate_analysis(broken, news, market)
 
     def test_citation_exclusion_continues_supported_downstream_assessments(self):
         from test_market_impact import facts
         market, news, obs, report, interpretation = self.narrative_inputs()
         value = copy.deepcopy(self.analysis)
-        value["important_events"] = [{"event": report, "reason": interpretation, "impact": "Positive",
-            "sources": [{"title": "Invented", "url": "https://unqualified.example"}]}]
         data = facts("Markets declined, driven by AI selling")
         baseline = self.call_response(json.dumps(self.analysis), market=market, facts=data)
-        result = self.call_response(json.dumps(value), market=market, facts=data)
-        self.assertEqual(result["important_events"], [])
-        self.assertEqual(result["market_impact_assessments"], baseline["market_impact_assessments"])
-        self.assertEqual(result["conditional_scenarios"], baseline["conditional_scenarios"])
+        for sources in ([], [{"title": "Invented", "url": "https://unqualified.example"}]):
+            with self.subTest(sources=sources):
+                value["important_events"] = [{"event": report, "reason": interpretation,
+                    "impact": "Positive", "sources": sources}]
+                result = self.call_response(json.dumps(value), market=market, facts=data)
+                self.assertEqual(result["important_events"], [])
+                self.assertEqual(result["market_impact_assessments"], baseline["market_impact_assessments"])
+                self.assertEqual(result["conditional_scenarios"], baseline["conditional_scenarios"])
 
     def test_citation_exclusion_omits_uncertain_watchlist_but_checks_its_structure(self):
         from analyst import _validate_optional_watchlist, prepare_qualified_news
@@ -598,7 +604,7 @@ class AnalystMissingDataTests(unittest.TestCase):
         news = prepare_qualified_news(fact_result(), market)
         value = base_analysis([upcoming_event("2026-11-18")])
         value["important_events"] = [{"event": "Excluded", "reason": "Unsupported", "impact": "Mixed",
-            "sources": [{"title": "Invented", "url": "https://unqualified.example"}]}]
+            "sources": []}]
         result = _validate_optional_watchlist(value, news, market, date(2026, 11, 17))
         self.assertEqual(result["upcoming_high_impact_events"], [])
         self.assertTrue(any("omitted model watchlist" in note for note in result["missing_information"]))
@@ -612,6 +618,8 @@ class AnalystMissingDataTests(unittest.TestCase):
         value = copy.deepcopy(self.analysis)
         for defect in ("probability", "structure", "citation", "citation_fields"):
             broken = copy.deepcopy(value)
+            broken["important_events"] = [{"event": "Unsupported", "reason": "Unsupported",
+                "impact": "Mixed", "sources": []}]
             broken["market_summary"] = "Unsupported prose should not hide a fatal error"
             if defect == "probability":
                 broken["next_day"]["up_probability"] = 99
@@ -622,6 +630,19 @@ class AnalystMissingDataTests(unittest.TestCase):
                     "sources": [{} if defect == "citation_fields" else "malformed citation"]}]
             with self.subTest(defect=defect), self.assertRaises(ValueError):
                 self.call_response(json.dumps(broken), market=inputs[0], facts=facts("Markets declined, driven by AI selling"))
+
+    def test_missing_or_nonlist_sources_remain_fatal(self):
+        from analyst import _validate_optional_watchlist
+        from datetime import date
+        market, news, obs, report, interpretation = self.narrative_inputs()
+        for sources in (None, {}, "invalid", "missing"):
+            value = copy.deepcopy(self.analysis)
+            event = {"event": report, "reason": interpretation, "impact": "Mixed", "sources": sources}
+            if sources == "missing":
+                event.pop("sources")
+            value["important_events"] = [event]
+            with self.subTest(sources=sources), self.assertRaisesRegex(ValueError, "sources must be a list"):
+                _validate_optional_watchlist(value, news, market, date(2026, 11, 17))
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -213,9 +213,8 @@ class UpcomingEventDiagnosticTests(unittest.TestCase):
         output["market_summary"] += " Therefore, the reported event caused the market decline."
         output["next_day"]["explanation"] = "POISON_PREMISE means Nifty will rally."
         output["key_risks"] = ["[NEWS:" + "0" * 20 + "][/NEWS]"]
-        source = upcoming_event("2026-11-18")["sources"]
         output["important_events"] = [{"event": "POISON_EVENT", "impact": "Positive",
-                                       "reason": "POISON_CAUSE", "sources": source}]
+                                       "reason": "POISON_CAUSE", "sources": []}]
         with TemporaryDirectory() as directory:
             previous = os.getcwd()
             try:
@@ -235,6 +234,8 @@ class UpcomingEventDiagnosticTests(unittest.TestCase):
                     self.assertTrue(any("Partial report" in note for note in saved["analysis"]["missing_information"]))
                     self.assertEqual(saved["analysis"]["next_day"]["explanation"], "")
                     self.assertEqual(saved["analysis"]["important_events"], [])
+                    self.assertTrue(any("no supporting sources" in note
+                                        for note in saved["analysis"]["missing_information"]))
                     self.assertEqual(saved["analysis"]["key_risks"], [])
                     self.assertNotIn("POISON", json.dumps(saved))
                     self.assertNotIn("[NEWS:" + "0" * 20, json.dumps(saved))

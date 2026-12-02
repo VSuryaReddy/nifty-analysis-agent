@@ -16,6 +16,14 @@ from analyst import analyze_market
 from economic_calendars import collect_economic_calendars
 from event_intelligence import CALENDAR_COVERAGE_NOTE
 from market_impact import annotate_impact_calendar_coverage
+from news_freshness import parse_publication_date
+
+
+def _source_publication_time(source):
+    try:
+        return parse_publication_date(source.get("original_published_at_utc"))
+    except (ValueError, TypeError, OverflowError):
+        return datetime.min.replace(tzinfo=timezone.utc)
 
 
 def main(event_records=None, calendar_policies=None):
@@ -128,6 +136,11 @@ def main(event_records=None, calendar_policies=None):
     if calendar_data is not None:
         report["economic_calendar"] = calendar_data["diagnostics"]
         report["economic_calendar_evidence"] = calendar_data["evidence"]
+
+    # Presentation only: analysis and validation have finished. Stable sorting
+    # preserves ties and source IDs; claims reference those IDs, not positions.
+    for event in report["news_evidence"].get("assessed_events", []):
+        event.get("sources", []).sort(key=_source_publication_time, reverse=True)
 
     Path("reports").mkdir(exist_ok=True)
 
